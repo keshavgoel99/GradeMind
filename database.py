@@ -238,3 +238,65 @@ def get_reference_answers(question_id):
     connection.close()
 
     return answers
+
+def submit_student_answer(
+    question_id,
+    student_identifier,
+    answer_text
+):
+    connection = get_connection()
+    cursor = connection.cursor()
+
+    cursor.execute("""
+        INSERT INTO student_answers (
+            question_id,
+            student_identifier,
+            answer_text
+        )
+        VALUES (?, ?, ?)
+    """, (
+        question_id,
+        student_identifier,
+        answer_text
+    ))
+
+    connection.commit()
+    connection.close()
+
+
+def get_student_answers(question_id):
+    connection = get_connection()
+    cursor = connection.cursor()
+
+    cursor.execute("""
+        SELECT id, student_identifier, answer_text,
+               status, submitted_at
+        FROM student_answers
+        WHERE question_id = ?
+        ORDER BY id DESC
+    """, (question_id,))
+
+    answers = cursor.fetchall()
+    connection.close()
+
+    return answers
+
+def create_submission_table():
+    connection = get_connection()
+    cursor = connection.cursor()
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS student_answers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            question_id INTEGER NOT NULL,
+            student_identifier TEXT NOT NULL,
+            answer_text TEXT NOT NULL,
+            status TEXT DEFAULT 'Pending',
+            submitted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (question_id) REFERENCES questions(id)
+        )
+    """)
+
+    connection.commit()
+    connection.close()
+

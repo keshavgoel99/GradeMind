@@ -12,14 +12,19 @@ from database import (
     create_criterion,
     get_criteria,
     add_reference_answer,
-    get_reference_answers
+    get_reference_answers,
+    create_submission_table,
+    submit_student_answer,
+    get_student_answers
 )
 
 # Initialize database
 initialize_database()
 from database import create_rubric_tables
+from database import create_submission_table
 
 create_rubric_tables()
+create_submission_table()
 # Page configuration
 st.set_page_config(
     page_title="GradeMind",
@@ -46,6 +51,7 @@ page = st.sidebar.radio(
         "Dashboard",
         "Create Exam",
         "Rubric Builder",
+        "Answer Submission",
         "AI Assessment",
         "Analytics"
     ]
@@ -357,6 +363,114 @@ elif page == "Rubric Builder":
 
         else:
             st.info("Create your first question to get started.")
+
+
+elif page == "Answer Submission":
+
+    st.header("📝 Student Answer Submission")
+
+    exams = get_exams_for_dropdown()
+
+    if not exams:
+        st.warning("Create an exam first.")
+
+    else:
+
+        exam_options = {
+            exam[1]: exam[0] for exam in exams
+        }
+
+        selected_exam = st.selectbox(
+            "Select Examination",
+            list(exam_options.keys())
+        )
+
+        exam_id = exam_options[selected_exam]
+
+        questions = get_questions_for_exam(exam_id)
+
+        if not questions:
+            st.warning("Add questions to this exam first.")
+
+        else:
+
+            question_options = {
+                f"Q{q[1]}: {q[2][:60]}": q[0]
+                for q in questions
+            }
+
+            selected_question = st.selectbox(
+                "Select Question",
+                list(question_options.keys())
+            )
+
+            question_id = question_options[selected_question]
+
+            st.divider()
+
+            st.subheader("Submit Student Answer")
+
+            with st.form("student_answer_form"):
+
+                student_id = st.text_input(
+                    "Student Identifier",
+                    placeholder="Example: BCA001"
+                )
+
+                answer_text = st.text_area(
+                    "Student's Answer",
+                    height=250,
+                    placeholder="Enter the student's answer here..."
+                )
+
+                submitted = st.form_submit_button(
+                    "Submit Answer"
+                )
+
+                if submitted:
+
+                    if student_id.strip() and answer_text.strip():
+
+                        submit_student_answer(
+                            question_id,
+                            student_id.strip(),
+                            answer_text.strip()
+                        )
+
+                        st.success(
+                            "Student answer saved successfully!"
+                        )
+
+                        st.rerun()
+
+                    else:
+                        st.error(
+                            "Enter both student ID and answer."
+                        )
+
+            st.divider()
+
+            st.subheader("Submitted Answers")
+
+            answers = get_student_answers(question_id)
+
+            if answers:
+
+                for answer in answers:
+
+                    with st.expander(
+                        f"Student: {answer[1]} | {answer[3]}"
+                    ):
+
+                        st.write(answer[2])
+
+                        st.caption(
+                            f"Submitted: {answer[4]}"
+                        )
+
+            else:
+                st.info("No student answers submitted yet.")
+
 
 # AI Assessment
 elif page == "AI Assessment":
