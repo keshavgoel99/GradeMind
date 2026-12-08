@@ -2,15 +2,46 @@
 from functools import lru_cache
 import re
 
-from sentence_transformers import SentenceTransformer, util
+from sentence_transformers import SentenceTransformer, CrossEncoder, util
 
 MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
-
+NLI_MODEL_NAME = "cross-encoder/nli-deberta-v3-xsmall"
 
 @lru_cache(maxsize=1)
 def load_model():
     return SentenceTransformer(MODEL_NAME)
 
+@lru_cache(maxsize=1)
+def load_nli_model():
+    return CrossEncoder(NLI_MODEL_NAME)
+
+
+def detect_contradictions(student_sentences, expected_statement, nli_model):
+    if not student_sentences or not expected_statement:
+        return []
+
+    pairs = [
+        (sentence, expected_statement)
+        for sentence in student_sentences
+    ]
+
+    predictions = nli_model.predict(
+        pairs,
+        apply_softmax=True
+    )
+
+    contradictions = []
+
+    for sentence, scores in zip(student_sentences, predictions):
+        contradiction_score = float(scores[0])
+
+        if contradiction_score >= 0.70:
+            contradictions.append({
+                "sentence": sentence,
+                "confidence": round(contradiction_score, 3)
+            })
+
+    return contradictions
 
 def split_into_sentences(text):
     if not text or not text.strip():
