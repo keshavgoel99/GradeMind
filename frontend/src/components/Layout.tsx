@@ -27,6 +27,7 @@ export function Layout({ children }: { children: ReactNode }) {
       <ScrollProgress />
       <div className="mobile-bar">
         <NavLink to="/" className="brand-mark" onClick={() => setMenuOpen(false)}>
+          <span className="brand-dot" aria-hidden="true" />
           GradeMind
         </NavLink>
         <button
@@ -42,6 +43,7 @@ export function Layout({ children }: { children: ReactNode }) {
 
       <aside id="primary-nav" className={`sidebar ${menuOpen ? 'is-open' : ''}`} aria-label="Primary Navigation">
         <NavLink to="/" className="brand-mark" onClick={() => setMenuOpen(false)}>
+          <span className="brand-dot" aria-hidden="true" />
           GradeMind
         </NavLink>
         <nav className="nav-list">
