@@ -2,3 +2,5 @@ streamlit
 pandas
 plotly
 sentence-transformers
+fastapi
+uvicorn
