@@ -1,11 +1,62 @@
 
+from contextlib import contextmanager
+import json
 import sqlite3
 
 DATABASE_NAME = "grademind.db"
 
+SUBMISSION_STATUS_PENDING = "Pending"
+SUBMISSION_STATUS_SUBMITTED = "Submitted"
+SUBMISSION_STATUS_ASSESSED = "Assessed"
+SUBMISSION_STATUS_APPROVED = "Approved"
+
+ASSESSMENT_STATUS_PENDING_REVIEW = "Pending Review"
+ASSESSMENT_STATUS_APPROVED = "Approved"
+
+RUBRIC_STATUS_PENDING = "Pending"
+RUBRIC_STATUS_APPROVED = "Approved"
+RUBRIC_STATUS_CHANGES_REQUESTED = "Changes Requested"
+
+CHANGE_REQUEST_OPEN = "Open"
+CHANGE_REQUEST_ADDRESSED = "Addressed"
+
+VALID_ASSESSMENT_MODES = ("Individual", "Collaborative")
+
 
 def get_connection():
-    return sqlite3.connect(DATABASE_NAME)
+    connection = sqlite3.connect(DATABASE_NAME)
+    connection.execute("PRAGMA foreign_keys = ON")
+    return connection
+
+
+@contextmanager
+def _db_tx():
+    connection = get_connection()
+    try:
+        yield connection
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def _create_indexes(cursor):
+    indexes = [
+        "CREATE INDEX IF NOT EXISTS idx_questions_exam_id ON questions(exam_id)",
+        "CREATE INDEX IF NOT EXISTS idx_rubric_criteria_question_id ON rubric_criteria(question_id)",
+        "CREATE INDEX IF NOT EXISTS idx_reference_answers_question_id ON reference_answers(question_id)",
+        "CREATE INDEX IF NOT EXISTS idx_student_answers_question_id ON student_answers(question_id)",
+        "CREATE INDEX IF NOT EXISTS idx_student_answers_q_student ON student_answers(question_id, student_identifier)",
+        "CREATE INDEX IF NOT EXISTS idx_assessment_runs_submission_id ON assessment_runs(submission_id)",
+        "CREATE INDEX IF NOT EXISTS idx_assessment_runs_status ON assessment_runs(status)",
+        "CREATE INDEX IF NOT EXISTS idx_criterion_results_run_id ON criterion_results(run_id)",
+        "CREATE INDEX IF NOT EXISTS idx_rubric_reviews_exam_version ON rubric_reviews(exam_id, reviewed_version)",
+        "CREATE INDEX IF NOT EXISTS idx_change_requests_exam_status ON change_requests(exam_id, status)",
+    ]
+    for stmt in indexes:
+        cursor.execute(stmt)
 
 
 def initialize_database():
@@ -20,6 +71,8 @@ def initialize_database():
             class_name TEXT NOT NULL,
             assessment_mode TEXT NOT NULL,
             total_marks INTEGER NOT NULL,
+            required_rubric_approvals INTEGER DEFAULT 2,
+            rubric_version INTEGER DEFAULT 1,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
@@ -30,31 +83,126 @@ def initialize_database():
 
 def create_exam(exam_name, subject, class_name,
                 assessment_mode, total_marks, required_approvals=2):
+    exam_name = str(exam_name).strip()
+    subject = str(subject).strip()
+    class_name = str(class_name).strip()
+    if not exam_name or not subject or not class_name:
+        raise ValueError("Exam name, subject, and class are required.")
+    if assessment_mode not in VALID_ASSESSMENT_MODES:
+        raise ValueError("Invalid assessment mode.")
+    if total_marks <= 0 or required_approvals < 1:
+        raise ValueError("Total marks and required approvals must be positive.")
+    if assessment_mode == "Individual":
+        required_approvals = 1
 
-    connection = get_connection()
-    cursor = connection.cursor()
-
-    cursor.execute("""
-        INSERT INTO exams (
+    with _db_tx() as connection:
+        cursor = connection.cursor()
+        cursor.execute("""
+            INSERT INTO exams (
+                exam_name,
+                subject,
+                class_name,
+                assessment_mode,
+                total_marks,
+                required_rubric_approvals
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (
             exam_name,
             subject,
             class_name,
             assessment_mode,
             total_marks,
-            required_rubric_approvals
-        )
-        VALUES (?, ?, ?, ?, ?, ?)
-    """, (
-        exam_name,
-        subject,
-        class_name,
-        assessment_mode,
-        total_marks,
-        required_approvals
-    ))
+            required_approvals
+        ))
+        return cursor.lastrowid
 
-    connection.commit()
-    connection.close()
+
+def get_exam(exam_id):
+    with _db_tx() as connection:
+        cursor = connection.cursor()
+        cursor.execute("""
+            SELECT id, exam_name, subject, class_name,
+                   assessment_mode, total_marks,
+                   required_rubric_approvals, rubric_version, created_at
+            FROM exams
+            WHERE id = ?
+        """, (exam_id,))
+        return cursor.fetchone()
+
+
+def update_exam(exam_id, exam_name, subject, class_name,
+                assessment_mode, total_marks, required_approvals=None):
+    exam_name = str(exam_name).strip()
+    subject = str(subject).strip()
+    class_name = str(class_name).strip()
+    if not exam_name or not subject or not class_name:
+        raise ValueError("Exam name, subject, and class are required.")
+    if assessment_mode not in VALID_ASSESSMENT_MODES:
+        raise ValueError("Invalid assessment mode.")
+    if total_marks <= 0:
+        raise ValueError("Total marks must be positive.")
+
+    with _db_tx() as connection:
+        cursor = connection.cursor()
+        cursor.execute("SELECT required_rubric_approvals FROM exams WHERE id = ?", (exam_id,))
+        row = cursor.fetchone()
+        if not row:
+            raise ValueError("Exam not found.")
+        if required_approvals is None:
+            required_approvals = 1 if assessment_mode == "Individual" else (row[0] or 2)
+        elif required_approvals < 1:
+            raise ValueError("Required approvals must be positive.")
+        if assessment_mode == "Individual":
+            required_approvals = 1
+
+        cursor.execute("""
+            UPDATE exams
+            SET exam_name = ?, subject = ?, class_name = ?,
+                assessment_mode = ?, total_marks = ?, required_rubric_approvals = ?
+            WHERE id = ?
+        """, (exam_name, subject, class_name, assessment_mode, total_marks, required_approvals, exam_id))
+
+
+def delete_exam(exam_id):
+    with _db_tx() as connection:
+        cursor = connection.cursor()
+        cursor.execute("SELECT 1 FROM exams WHERE id = ?", (exam_id,))
+        if not cursor.fetchone():
+            raise ValueError("Exam not found.")
+        cursor.execute("""
+            DELETE FROM criterion_results
+            WHERE run_id IN (
+                SELECT ar.id FROM assessment_runs ar
+                JOIN student_answers sa ON ar.submission_id = sa.id
+                JOIN questions q ON sa.question_id = q.id
+                WHERE q.exam_id = ?
+            )
+        """, (exam_id,))
+        cursor.execute("""
+            DELETE FROM assessment_runs
+            WHERE submission_id IN (
+                SELECT sa.id FROM student_answers sa
+                JOIN questions q ON sa.question_id = q.id
+                WHERE q.exam_id = ?
+            )
+        """, (exam_id,))
+        cursor.execute("""
+            DELETE FROM student_answers
+            WHERE question_id IN (SELECT id FROM questions WHERE exam_id = ?)
+        """, (exam_id,))
+        cursor.execute("""
+            DELETE FROM reference_answers
+            WHERE question_id IN (SELECT id FROM questions WHERE exam_id = ?)
+        """, (exam_id,))
+        cursor.execute("""
+            DELETE FROM rubric_criteria
+            WHERE question_id IN (SELECT id FROM questions WHERE exam_id = ?)
+        """, (exam_id,))
+        cursor.execute("DELETE FROM questions WHERE exam_id = ?", (exam_id,))
+        cursor.execute("DELETE FROM change_requests WHERE exam_id = ?", (exam_id,))
+        cursor.execute("DELETE FROM rubric_reviews WHERE exam_id = ?", (exam_id,))
+        cursor.execute("DELETE FROM exams WHERE id = ?", (exam_id,))
 
 
 def get_all_exams():
@@ -153,21 +301,35 @@ def get_exams_for_dropdown():
 
 def create_question(exam_id, question_number,
                     question_text, max_marks):
+    question_text = str(question_text).strip()
+    if question_number < 1 or not question_text or max_marks <= 0:
+        raise ValueError("Valid question number, text, and positive max marks are required.")
 
-    connection = get_connection()
-    cursor = connection.cursor()
-
-    cursor.execute("""
-        INSERT INTO questions (
-            exam_id, question_number,
-            question_text, max_marks
+    with _db_tx() as connection:
+        cursor = connection.cursor()
+        cursor.execute("SELECT 1 FROM exams WHERE id = ?", (exam_id,))
+        if not cursor.fetchone():
+            raise ValueError("Exam not found.")
+        cursor.execute(
+            "SELECT 1 FROM questions WHERE exam_id = ? AND question_number = ?",
+            (exam_id, question_number),
         )
-        VALUES (?, ?, ?, ?)
-    """, (exam_id, question_number, question_text, max_marks))
+        if cursor.fetchone():
+            raise ValueError(f"Question {question_number} already exists for this exam.")
 
-    connection.commit()
-    connection.close()
-    mark_rubric_changed(exam_id)
+        cursor.execute("""
+            INSERT INTO questions (
+                exam_id, question_number,
+                question_text, max_marks
+            )
+            VALUES (?, ?, ?, ?)
+        """, (exam_id, question_number, question_text, max_marks))
+        question_id = cursor.lastrowid
+        cursor.execute(
+            "UPDATE exams SET rubric_version = COALESCE(rubric_version, 1) + 1 WHERE id = ?",
+            (exam_id,),
+        )
+        return question_id
 
 def get_questions_for_exam(exam_id):
     connection = get_connection()
@@ -194,10 +356,13 @@ def create_criterion(
     keywords,
     misconceptions=""
 ):
+    if not str(name).strip() or marks <= 0:
+        raise ValueError("Criterion name and positive marks are required.")
+
     connection = get_connection()
     cursor = connection.cursor()
     cursor.execute(
-        "SELECT exam_id FROM questions WHERE id = ?",
+        "SELECT exam_id, max_marks FROM questions WHERE id = ?",
         (question_id,)
     )
     exam_row = cursor.fetchone()
@@ -206,7 +371,14 @@ def create_criterion(
         connection.close()
         raise ValueError("Question not found.")
 
-    exam_id = exam_row[0]
+    exam_id, question_max = exam_row
+    cursor.execute(
+        "SELECT COALESCE(SUM(max_marks), 0) FROM rubric_criteria WHERE question_id = ?",
+        (question_id,)
+    )
+    if cursor.fetchone()[0] + marks > question_max:
+        connection.close()
+        raise ValueError("Allocated marks cannot exceed the question's maximum marks.")
 
     cursor.execute("""
         INSERT INTO rubric_criteria
@@ -265,6 +437,8 @@ def get_criteria_with_ids(question_id):
     return criteria
 
 def add_reference_answer(question_id, answer_text):
+    if not str(answer_text).strip():
+        raise ValueError("Reference answer cannot be empty.")
     connection = get_connection()
     cursor = connection.cursor()
     cursor.execute(
@@ -308,26 +482,53 @@ def get_reference_answers(question_id):
 def submit_student_answer(
     question_id,
     student_identifier,
-    answer_text
+    answer_text,
+    allow_resubmit=False
 ):
-    connection = get_connection()
-    cursor = connection.cursor()
+    student_identifier = str(student_identifier).strip()
+    answer_text = str(answer_text).strip()
+    if not student_identifier or not answer_text:
+        raise ValueError("Student identifier and answer text are required.")
 
-    cursor.execute("""
-        INSERT INTO student_answers (
+    with _db_tx() as connection:
+        cursor = connection.cursor()
+        cursor.execute("SELECT 1 FROM questions WHERE id = ?", (question_id,))
+        if not cursor.fetchone():
+            raise ValueError("Question not found.")
+
+        cursor.execute("""
+            SELECT id, status FROM student_answers
+            WHERE question_id = ? AND LOWER(TRIM(student_identifier)) = LOWER(?)
+            ORDER BY id DESC LIMIT 1
+        """, (question_id, student_identifier))
+        existing = cursor.fetchone()
+        if existing:
+            if existing[1] == SUBMISSION_STATUS_APPROVED:
+                raise ValueError("Cannot resubmit after assessment has been approved.")
+            if not allow_resubmit:
+                raise ValueError("A submission for this student and question already exists.")
+            cursor.execute("""
+                UPDATE student_answers
+                SET answer_text = ?, status = ?, submitted_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+            """, (answer_text, SUBMISSION_STATUS_PENDING, existing[0]))
+            return existing[0]
+
+        cursor.execute("""
+            INSERT INTO student_answers (
+                question_id,
+                student_identifier,
+                answer_text,
+                status
+            )
+            VALUES (?, ?, ?, ?)
+        """, (
             question_id,
             student_identifier,
-            answer_text
-        )
-        VALUES (?, ?, ?)
-    """, (
-        question_id,
-        student_identifier,
-        answer_text
-    ))
-
-    connection.commit()
-    connection.close()
+            answer_text,
+            SUBMISSION_STATUS_PENDING
+        ))
+        return cursor.lastrowid
 
 
 def get_student_answers(question_id):
@@ -402,13 +603,46 @@ def create_assessment_tables():
         )
     """)
 
+    cursor.execute("PRAGMA table_info(assessment_runs)")
+    run_columns = [column[1] for column in cursor.fetchall()]
+
+    if "rubric_version" not in run_columns:
+        cursor.execute("""
+            ALTER TABLE assessment_runs
+            ADD COLUMN rubric_version INTEGER DEFAULT 1
+        """)
+
+    if "approved_by" not in run_columns:
+        cursor.execute("""
+            ALTER TABLE assessment_runs
+            ADD COLUMN approved_by TEXT DEFAULT ''
+        """)
+
     cursor.execute("PRAGMA table_info(criterion_results)")
     columns = [column[1] for column in cursor.fetchall()]
+
+    if "criterion_id" not in columns:
+        cursor.execute("""
+            ALTER TABLE criterion_results
+            ADD COLUMN criterion_id INTEGER
+        """)
+
+    if "concept_coverage" not in columns:
+        cursor.execute("""
+            ALTER TABLE criterion_results
+            ADD COLUMN concept_coverage REAL
+        """)
 
     if "detected_misconceptions" not in columns:
         cursor.execute("""
             ALTER TABLE criterion_results
             ADD COLUMN detected_misconceptions TEXT DEFAULT ''
+        """)
+
+    if "detected_contradictions" not in columns:
+        cursor.execute("""
+            ALTER TABLE criterion_results
+            ADD COLUMN detected_contradictions TEXT DEFAULT ''
         """)
 
     # Add columns for concept-level explainability
@@ -450,64 +684,128 @@ def create_assessment_tables():
     connection.commit()
     connection.close()
 
+def _check_rubric_approved_cursor(cursor, exam_id):
+    cursor.execute("""
+        SELECT assessment_mode, required_rubric_approvals, rubric_version
+        FROM exams WHERE id = ?
+    """, (exam_id,))
+    exam = cursor.fetchone()
+    if not exam:
+        raise ValueError("Exam not found.")
+    assessment_mode, required_approvals, current_version = exam
+    required_approvals = required_approvals or 2
+    current_version = current_version or 1
+    if assessment_mode != "Collaborative":
+        return current_version
+    cursor.execute("""
+        SELECT
+            COUNT(CASE WHEN decision = 'Approved' THEN 1 END),
+            COUNT(CASE WHEN decision = 'Request Changes' THEN 1 END)
+        FROM rubric_reviews
+        WHERE exam_id = ? AND reviewed_version = ?
+    """, (exam_id, current_version))
+    approved_count, change_requests = cursor.fetchone()
+    if change_requests > 0 or approved_count < required_approvals:
+        raise ValueError("Rubric has not completed required teacher approvals.")
+    return current_version
+
+
 def save_assessment(submission_id, results):
+    if not results:
+        raise ValueError("Cannot save empty assessment results.")
+
+    with _db_tx() as connection:
+        cursor = connection.cursor()
+
+        cursor.execute("""
+            SELECT sa.status, q.exam_id
+            FROM student_answers sa
+            JOIN questions q ON sa.question_id = q.id
+            WHERE sa.id = ?
+        """, (submission_id,))
+        sub_row = cursor.fetchone()
+        if not sub_row:
+            raise ValueError("Submission not found.")
+        if sub_row[0] == SUBMISSION_STATUS_APPROVED:
+            raise ValueError("Cannot reassess an already approved submission.")
+
+        rubric_version = _check_rubric_approved_cursor(cursor, sub_row[1])
+        total = round(sum(float(result["suggested_marks"]) for result in results), 2)
+
+        cursor.execute("""
+            INSERT INTO assessment_runs (
+                submission_id, total_suggested_marks, status, rubric_version
+            )
+            VALUES (?, ?, ?, ?)
+        """, (submission_id, total, ASSESSMENT_STATUS_PENDING_REVIEW, rubric_version))
+
+        run_id = cursor.lastrowid
+
+        for result in results:
+            contradictions = result.get("detected_contradictions", [])
+            contradictions_json = json.dumps(contradictions) if contradictions else ""
+            cursor.execute("""
+                INSERT INTO criterion_results
+                (
+                    run_id,
+                    criterion_id,
+                    criterion_name,
+                    max_marks,
+                    similarity,
+                    concept_coverage,
+                    suggested_marks,
+                    evidence,
+                    review_required,
+                    detected_misconceptions,
+                    detected_contradictions,
+                    matched_keywords,
+                    partially_matched_keywords,
+                    missing_keywords,
+                    reference_coverage,
+                    reference_consensus_coverage,
+                    reference_unique_coverage
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                run_id,
+                result.get("criterion_id"),
+                result["criterion"],
+                result["max_marks"],
+                result["similarity"],
+                result.get("concept_coverage"),
+                result["suggested_marks"],
+                result["evidence"],
+                int(result["review_required"]),
+                ", ".join(result.get("detected_misconceptions", [])),
+                contradictions_json,
+                ", ".join(result.get("matched_keywords", [])),
+                ", ".join(result.get("partially_matched_keywords", [])),
+                ", ".join(result.get("missing_keywords", [])),
+                result.get("reference_coverage"),
+                result.get("reference_consensus_coverage"),
+                result.get("reference_unique_coverage")
+            ))
+
+        cursor.execute(
+            "UPDATE student_answers SET status = ? WHERE id = ?",
+            (SUBMISSION_STATUS_ASSESSED, submission_id)
+        )
+
+        return run_id
+
+
+def get_assessment_counts():
     connection = get_connection()
     cursor = connection.cursor()
-
-    total = sum(
-        result["suggested_marks"] for result in results
-    )
-
     cursor.execute("""
-        INSERT INTO assessment_runs (
-            submission_id, total_suggested_marks
-        )
-        VALUES (?, ?)
-    """, (submission_id, total))
-
-    run_id = cursor.lastrowid
-
-    for result in results:
-        cursor.execute("""
-            INSERT INTO criterion_results
-            (
-                run_id,
-                criterion_name,
-                max_marks,
-                similarity,
-                suggested_marks,
-                evidence,
-                review_required,
-                detected_misconceptions,
-                matched_keywords,
-                partially_matched_keywords,
-                missing_keywords,
-                reference_coverage,
-                reference_consensus_coverage,
-                reference_unique_coverage
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            run_id,
-            result["criterion"],
-            result["max_marks"],
-            result["similarity"],
-            result["suggested_marks"],
-            result["evidence"],
-            int(result["review_required"]),
-            ", ".join(result.get("detected_misconceptions", [])),
-            ", ".join(result.get("matched_keywords", [])),
-            ", ".join(result.get("partially_matched_keywords", [])),
-            ", ".join(result.get("missing_keywords", [])),
-            result.get("reference_coverage"),
-            result.get("reference_consensus_coverage"),
-            result.get("reference_unique_coverage")
-        ))
-        
-    connection.commit()
+        SELECT
+            COUNT(*),
+            COUNT(CASE WHEN status = 'Pending Review' THEN 1 END)
+        FROM assessment_runs
+    """)
+    total, pending = cursor.fetchone()
     connection.close()
-
-    return run_id
+    return total, pending
 
 
 def get_assessments(status=None):
@@ -585,108 +883,151 @@ def get_assessment_details(run_id):
     return results, submission
 
 
-def approve_assessment(run_id, awarded_marks, feedback=""):
-    connection = get_connection()
-    cursor = connection.cursor()
+def approve_assessment(run_id, awarded_marks, feedback="", reviewer_name=None):
+    if reviewer_name is not None and not str(reviewer_name).strip():
+        raise ValueError("Reviewer name cannot be empty.")
 
-    cursor.execute("""
-        SELECT COALESCE(SUM(max_marks), 0)
-        FROM criterion_results
-        WHERE run_id = ?
-    """, (run_id,))
+    with _db_tx() as connection:
+        cursor = connection.cursor()
 
-    maximum_marks = cursor.fetchone()[0]
+        cursor.execute("""
+            SELECT ar.status, q.exam_id
+            FROM assessment_runs ar
+            JOIN student_answers sa ON ar.submission_id = sa.id
+            JOIN questions q ON sa.question_id = q.id
+            WHERE ar.id = ?
+        """, (run_id,))
+        run_row = cursor.fetchone()
+        if not run_row:
+            raise ValueError("Assessment run not found.")
+        if run_row[0] == ASSESSMENT_STATUS_APPROVED:
+            raise ValueError("Assessment has already been approved.")
+        _check_rubric_approved_cursor(cursor, run_row[1])
 
-    if awarded_marks < 0 or awarded_marks > maximum_marks:
-        connection.close()
-        raise ValueError("Final marks exceed allowed limits.")
+        cursor.execute("""
+            SELECT COALESCE(SUM(max_marks), 0)
+            FROM criterion_results
+            WHERE run_id = ?
+        """, (run_id,))
+        maximum_marks = cursor.fetchone()[0]
 
-    cursor.execute("""
-        UPDATE criterion_results
-        SET awarded_marks = suggested_marks
-        WHERE run_id = ?
-    """, (run_id,))
+        if awarded_marks < 0 or awarded_marks > maximum_marks:
+            raise ValueError("Final marks exceed allowed limits.")
 
-    # Individual teacher-edited marks are updated separately
-    # before this function is called.
+        cursor.execute("""
+            UPDATE criterion_results
+            SET awarded_marks = COALESCE(awarded_marks, suggested_marks)
+            WHERE run_id = ?
+        """, (run_id,))
 
-    cursor.execute("""
-        UPDATE assessment_runs
-        SET final_marks = ?,
-            teacher_feedback = ?,
-            status = 'Approved',
-            reviewed_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-    """, (awarded_marks, feedback, run_id))
+        cursor.execute("""
+            UPDATE assessment_runs
+            SET final_marks = ?,
+                teacher_feedback = ?,
+                approved_by = ?,
+                status = ?,
+                reviewed_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+        """, (awarded_marks, feedback, (reviewer_name or "").strip(), ASSESSMENT_STATUS_APPROVED, run_id))
 
-    connection.commit()
-    connection.close()
+        cursor.execute("""
+            UPDATE student_answers
+            SET status = ?
+            WHERE id = (SELECT submission_id FROM assessment_runs WHERE id = ?)
+        """, (SUBMISSION_STATUS_APPROVED, run_id))
 
 
 def update_criterion_marks(run_id, criterion_name, marks):
-    connection = get_connection()
-    cursor = connection.cursor()
+    with _db_tx() as connection:
+        cursor = connection.cursor()
 
-    cursor.execute("""
-        SELECT max_marks
-        FROM criterion_results
-        WHERE run_id = ? AND criterion_name = ?
-    """, (run_id, criterion_name))
+        cursor.execute("SELECT status FROM assessment_runs WHERE id = ?", (run_id,))
+        run_row = cursor.fetchone()
+        if not run_row:
+            raise ValueError("Assessment run not found.")
+        if run_row[0] == ASSESSMENT_STATUS_APPROVED:
+            raise ValueError("Cannot modify marks of an approved assessment.")
 
-    record = cursor.fetchone()
+        cursor.execute("""
+            SELECT max_marks
+            FROM criterion_results
+            WHERE run_id = ? AND criterion_name = ?
+        """, (run_id, criterion_name))
 
-    if record is None:
-        connection.close()
-        raise ValueError("Criterion not found.")
+        record = cursor.fetchone()
 
-    if marks < 0 or marks > record[0]:
-        connection.close()
-        raise ValueError("Marks outside criterion limits.")
+        if record is None:
+            raise ValueError("Criterion not found.")
 
-    cursor.execute("""
-        UPDATE criterion_results
-        SET awarded_marks = ?
-        WHERE run_id = ? AND criterion_name = ?
-    """, (marks, run_id, criterion_name))
+        if marks < 0 or marks > record[0]:
+            raise ValueError("Marks outside criterion limits.")
 
-    connection.commit()
-    connection.close()
+        cursor.execute("""
+            UPDATE criterion_results
+            SET awarded_marks = ?
+            WHERE run_id = ? AND criterion_name = ?
+        """, (marks, run_id, criterion_name))
 
 
-def finalize_assessment(run_id, feedback=""):
-    connection = get_connection()
-    cursor = connection.cursor()
+def finalize_assessment(run_id, feedback="", reviewer_name=None):
+    if reviewer_name is not None and not str(reviewer_name).strip():
+        raise ValueError("Reviewer name cannot be empty.")
 
-    cursor.execute("""
-        SELECT SUM(COALESCE(awarded_marks, suggested_marks)),
-               SUM(max_marks)
-        FROM criterion_results
-        WHERE run_id = ?
-    """, (run_id,))
+    with _db_tx() as connection:
+        cursor = connection.cursor()
 
-    total, maximum = cursor.fetchone()
+        cursor.execute("""
+            SELECT ar.status, q.exam_id
+            FROM assessment_runs ar
+            JOIN student_answers sa ON ar.submission_id = sa.id
+            JOIN questions q ON sa.question_id = q.id
+            WHERE ar.id = ?
+        """, (run_id,))
+        run_row = cursor.fetchone()
+        if not run_row:
+            raise ValueError("Assessment run not found.")
+        if run_row[0] == ASSESSMENT_STATUS_APPROVED:
+            raise ValueError("Assessment has already been approved.")
+        _check_rubric_approved_cursor(cursor, run_row[1])
 
-    if total is None:
-        connection.close()
-        raise ValueError("No criterion results found.")
+        cursor.execute("""
+            SELECT SUM(COALESCE(awarded_marks, suggested_marks)),
+                   SUM(max_marks)
+            FROM criterion_results
+            WHERE run_id = ?
+        """, (run_id,))
 
-    if total > maximum:
-        connection.close()
-        raise ValueError("Marks exceed the maximum.")
+        total, maximum = cursor.fetchone()
 
-    cursor.execute("""
-        UPDATE assessment_runs
-        SET final_marks = ?,
-            teacher_feedback = ?,
-            status = 'Approved',
-            reviewed_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-    """, (total, feedback, run_id))
+        if total is None:
+            raise ValueError("No criterion results found.")
 
-    connection.commit()
-    connection.close()
+        if total < 0 or total > maximum:
+            raise ValueError("Marks exceed the maximum.")
 
-    return total
+        cursor.execute("""
+            UPDATE criterion_results
+            SET awarded_marks = COALESCE(awarded_marks, suggested_marks)
+            WHERE run_id = ?
+        """, (run_id,))
+
+        cursor.execute("""
+            UPDATE assessment_runs
+            SET final_marks = ?,
+                teacher_feedback = ?,
+                approved_by = ?,
+                status = ?,
+                reviewed_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+        """, (total, feedback, (reviewer_name or "").strip(), ASSESSMENT_STATUS_APPROVED, run_id))
+
+        cursor.execute("""
+            UPDATE student_answers
+            SET status = ?
+            WHERE id = (SELECT submission_id FROM assessment_runs WHERE id = ?)
+        """, (SUBMISSION_STATUS_APPROVED, run_id))
+
+        return total
 
 def get_assessment_history_details(run_id):
     connection = get_connection()
@@ -805,6 +1146,7 @@ def create_collaboration_tables():
         )
     """)
 
+    _create_indexes(cursor)
     connection.commit()
     connection.close()
 
@@ -1058,11 +1400,14 @@ def update_criterion(
     keywords,
     misconceptions=""
 ):
+    if not str(name).strip() or marks <= 0:
+        raise ValueError("Criterion name and positive marks are required.")
+
     connection = get_connection()
     cursor = connection.cursor()
 
     cursor.execute("""
-        SELECT q.exam_id
+        SELECT q.exam_id, q.id, q.max_marks
         FROM rubric_criteria rc
         JOIN questions q ON rc.question_id = q.id
         WHERE rc.id = ?
@@ -1074,7 +1419,14 @@ def update_criterion(
         connection.close()
         raise ValueError("Criterion not found.")
 
-    exam_id = exam[0]
+    exam_id, question_id, question_max = exam
+    cursor.execute(
+        "SELECT COALESCE(SUM(max_marks), 0) FROM rubric_criteria WHERE question_id = ? AND id != ?",
+        (question_id, criterion_id)
+    )
+    if cursor.fetchone()[0] + marks > question_max:
+        connection.close()
+        raise ValueError("Updated criteria marks exceed the question's maximum marks.")
 
     cursor.execute("""
         UPDATE rubric_criteria
@@ -1100,33 +1452,111 @@ def update_criterion(
 
 
 def update_question(question_id, question_number, question_text, max_marks):
-    connection = get_connection()
-    cursor = connection.cursor()
+    question_text = str(question_text).strip()
+    if question_number < 1 or not question_text or max_marks <= 0:
+        raise ValueError("Valid question number, text, and positive max marks are required.")
 
-    cursor.execute(
-        "SELECT exam_id FROM questions WHERE id = ?",
-        (question_id,)
-    )
-    exam = cursor.fetchone()
+    with _db_tx() as connection:
+        cursor = connection.cursor()
 
-    if not exam:
-        connection.close()
-        raise ValueError("Question not found.")
+        cursor.execute("SELECT exam_id FROM questions WHERE id = ?", (question_id,))
+        exam = cursor.fetchone()
+        if not exam:
+            raise ValueError("Question not found.")
+        exam_id = exam[0]
 
-    exam_id = exam[0]
+        cursor.execute(
+            "SELECT 1 FROM questions WHERE exam_id = ? AND question_number = ? AND id != ?",
+            (exam_id, question_number, question_id),
+        )
+        if cursor.fetchone():
+            raise ValueError(f"Question {question_number} already exists for this exam.")
 
-    cursor.execute("""
-        UPDATE questions
-        SET question_number = ?,
-            question_text = ?,
-            max_marks = ?
-        WHERE id = ?
-    """, (question_number, question_text, max_marks, question_id))
+        cursor.execute(
+            "SELECT COALESCE(SUM(max_marks), 0) FROM rubric_criteria WHERE question_id = ?",
+            (question_id,),
+        )
+        if max_marks < cursor.fetchone()[0]:
+            raise ValueError("Question max marks cannot be less than allocated criteria marks.")
 
-    connection.commit()
-    connection.close()
+        cursor.execute("""
+            UPDATE questions
+            SET question_number = ?,
+                question_text = ?,
+                max_marks = ?
+            WHERE id = ?
+        """, (question_number, question_text, max_marks, question_id))
 
-    mark_rubric_changed(exam_id)
+        cursor.execute(
+            "UPDATE exams SET rubric_version = COALESCE(rubric_version, 1) + 1 WHERE id = ?",
+            (exam_id,),
+        )
+
+
+def delete_question(question_id):
+    with _db_tx() as connection:
+        cursor = connection.cursor()
+        cursor.execute("SELECT exam_id FROM questions WHERE id = ?", (question_id,))
+        row = cursor.fetchone()
+        if not row:
+            raise ValueError("Question not found.")
+        exam_id = row[0]
+        cursor.execute("""
+            DELETE FROM criterion_results
+            WHERE run_id IN (
+                SELECT ar.id FROM assessment_runs ar
+                JOIN student_answers sa ON ar.submission_id = sa.id
+                WHERE sa.question_id = ?
+            )
+        """, (question_id,))
+        cursor.execute("""
+            DELETE FROM assessment_runs
+            WHERE submission_id IN (SELECT id FROM student_answers WHERE question_id = ?)
+        """, (question_id,))
+        cursor.execute("DELETE FROM student_answers WHERE question_id = ?", (question_id,))
+        cursor.execute("DELETE FROM reference_answers WHERE question_id = ?", (question_id,))
+        cursor.execute("DELETE FROM rubric_criteria WHERE question_id = ?", (question_id,))
+        cursor.execute("DELETE FROM questions WHERE id = ?", (question_id,))
+        cursor.execute(
+            "UPDATE exams SET rubric_version = COALESCE(rubric_version, 1) + 1 WHERE id = ?",
+            (exam_id,),
+        )
+
+
+def delete_criterion(criterion_id):
+    with _db_tx() as connection:
+        cursor = connection.cursor()
+        cursor.execute("""
+            SELECT q.exam_id FROM rubric_criteria rc
+            JOIN questions q ON rc.question_id = q.id
+            WHERE rc.id = ?
+        """, (criterion_id,))
+        row = cursor.fetchone()
+        if not row:
+            raise ValueError("Criterion not found.")
+        cursor.execute("DELETE FROM rubric_criteria WHERE id = ?", (criterion_id,))
+        cursor.execute(
+            "UPDATE exams SET rubric_version = COALESCE(rubric_version, 1) + 1 WHERE id = ?",
+            (row[0],),
+        )
+
+
+def delete_reference_answer(reference_id):
+    with _db_tx() as connection:
+        cursor = connection.cursor()
+        cursor.execute("""
+            SELECT q.exam_id FROM reference_answers ra
+            JOIN questions q ON ra.question_id = q.id
+            WHERE ra.id = ?
+        """, (reference_id,))
+        row = cursor.fetchone()
+        if not row:
+            raise ValueError("Reference answer not found.")
+        cursor.execute("DELETE FROM reference_answers WHERE id = ?", (reference_id,))
+        cursor.execute(
+            "UPDATE exams SET rubric_version = COALESCE(rubric_version, 1) + 1 WHERE id = ?",
+            (row[0],),
+        )
 
 
 def get_reference_answers_with_ids(question_id):
@@ -1146,6 +1576,8 @@ def get_reference_answers_with_ids(question_id):
 
 
 def update_reference_answer(reference_id, answer_text):
+    if not str(answer_text).strip():
+        raise ValueError("Reference answer cannot be empty.")
     connection = get_connection()
     cursor = connection.cursor()
 

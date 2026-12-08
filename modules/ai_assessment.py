@@ -1,44 +1,66 @@
 
 from functools import lru_cache
+import logging
 import re
 
 from sentence_transformers import SentenceTransformer, CrossEncoder, util
 
+logger = logging.getLogger(__name__)
+
 MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 NLI_MODEL_NAME = "cross-encoder/nli-deberta-v3-xsmall"
+
+SEMANTIC_WEIGHT = 0.65
+CONCEPT_WEIGHT = 0.35
+BASE_SCORE_WEIGHT = 0.80
+REFERENCE_WEIGHT = 0.20
+CONTRADICTION_THRESHOLD = 0.70
+
 
 @lru_cache(maxsize=1)
 def load_model():
     return SentenceTransformer(MODEL_NAME)
 
+
 @lru_cache(maxsize=1)
 def load_nli_model():
-    return CrossEncoder(NLI_MODEL_NAME)
+    try:
+        return CrossEncoder(NLI_MODEL_NAME)
+    except Exception as exc:
+        logger.warning("Unable to load NLI model %s: %s", NLI_MODEL_NAME, exc)
+        return None
+
+
+def _get_contradiction_index(nli_model):
+    config = getattr(getattr(nli_model, "model", None), "config", None)
+    id2label = getattr(config, "id2label", None) or {}
+    for idx, label in id2label.items():
+        if str(label).lower() == "contradiction":
+            return int(idx)
+    return 0
 
 
 def detect_contradictions(student_sentences, expected_statement, nli_model):
-    if not student_sentences or not expected_statement:
+    """Detect student sentences that directly contradict the expected statement."""
+    if nli_model is None or not student_sentences or not expected_statement:
+        return []
+    if len(str(expected_statement).split()) < 3:
         return []
 
-    pairs = [
-        (sentence, expected_statement)
-        for sentence in student_sentences
-    ]
+    unique_sentences = list(dict.fromkeys(student_sentences))
+    pairs = [(sentence, expected_statement) for sentence in unique_sentences]
 
-    predictions = nli_model.predict(
-        pairs,
-        apply_softmax=True
-    )
+    predictions = nli_model.predict(pairs, apply_softmax=True)
+    contradiction_idx = _get_contradiction_index(nli_model)
 
     contradictions = []
-
-    for sentence, scores in zip(student_sentences, predictions):
-        contradiction_score = float(scores[0])
-
-        if contradiction_score >= 0.70:
+    for sentence, scores in zip(unique_sentences, predictions):
+        score_list = [float(s) for s in scores]
+        contradiction_score = score_list[contradiction_idx]
+        if contradiction_score >= CONTRADICTION_THRESHOLD and contradiction_score == max(score_list):
             contradictions.append({
                 "sentence": sentence,
-                "confidence": round(contradiction_score, 3)
+                "confidence": round(contradiction_score, 3),
             })
 
     return contradictions
@@ -181,14 +203,38 @@ def calculate_reference_coverage(
     return reference_score, consensus_score, unique_score
 
 
+def _clamp01(value):
+    return max(0.0, min(1.0, float(value)))
+
+
+def compute_criterion_score(semantic_similarity, concept_score, reference_score, max_marks):
+    """Compute scaled semantic score, combined score in [0, 1], and suggested marks."""
+    max_marks = float(max_marks)
+    if max_marks <= 0:
+        raise ValueError("Criterion max_marks must be positive.")
+
+    semantic_score = _clamp01((float(semantic_similarity) - 0.25) / 0.50)
+    if concept_score is not None:
+        combined_score = SEMANTIC_WEIGHT * semantic_score + CONCEPT_WEIGHT * _clamp01(concept_score)
+    else:
+        combined_score = semantic_score
+    if reference_score is not None:
+        combined_score = BASE_SCORE_WEIGHT * combined_score + REFERENCE_WEIGHT * _clamp01(reference_score)
+    combined_score = _clamp01(combined_score)
+    return semantic_score, combined_score, round(max_marks * combined_score, 2)
+
+
 def assess_answer(student_answer, criteria, reference_answers=None):
-    model = load_model()
+    """Evaluate a student answer against rubric criteria and optional reference answers."""
+    if not criteria:
+        return []
 
     sentences = split_into_sentences(student_answer)
-
     if not sentences:
         return []
 
+    model = load_model()
+    nli_model = load_nli_model()
     reference_answers = normalize_reference_answers(reference_answers)
 
     sentence_embeddings = model.encode(
@@ -200,15 +246,24 @@ def assess_answer(student_answer, criteria, reference_answers=None):
     answer_lower = student_answer.lower()
 
     for criterion in criteria:
-        criterion_name = criterion[0]
-        description = criterion[1] or ""
-        max_marks = float(criterion[2])
-        keywords = criterion[3] or ""
-        misconceptions = (
-            criterion[4]
-            if len(criterion) > 4 and criterion[4]
-            else ""
-        )
+        if len(criterion) >= 6 and (isinstance(criterion[0], int) or criterion[0] is None):
+            criterion_id = criterion[0]
+            criterion_name = criterion[1]
+            description = criterion[2] or ""
+            max_marks = float(criterion[3])
+            keywords = criterion[4] or ""
+            misconceptions = criterion[5] or ""
+        else:
+            criterion_id = None
+            criterion_name = criterion[0]
+            description = criterion[1] or ""
+            max_marks = float(criterion[2])
+            keywords = criterion[3] or ""
+            misconceptions = (
+                criterion[4]
+                if len(criterion) > 4 and criterion[4]
+                else ""
+            )
 
         keyword_list = [
             word.strip().lower()
@@ -248,11 +303,6 @@ def assess_answer(student_answer, criteria, reference_answers=None):
         )[:min(3, len(sentence_scores))]
 
         semantic_similarity = sum(top_matches) / len(top_matches)
-        
-        semantic_score = max(
-            0.0,
-            min(1.0, (semantic_similarity - 0.25) / 0.50)
-        )
 
         matched_keywords = []
         partially_matched_keywords = []
@@ -306,14 +356,8 @@ def assess_answer(student_answer, criteria, reference_answers=None):
 
         if keyword_list:
             concept_score = sum(concept_scores) / len(keyword_list)
-
-            combined_score = (
-                0.65 * semantic_score +
-                0.35 * concept_score
-            )
         else:
             concept_score = None
-            combined_score = semantic_score
 
         keyword_score = concept_score
 
@@ -330,17 +374,11 @@ def assess_answer(student_answer, criteria, reference_answers=None):
             model
         )
 
-        # Reference answers provide additional evidence.
-        # If no relevant references exist, retain the original score.
-        if reference_score is not None:
-            combined_score = (
-                0.80 * combined_score +
-                0.20 * reference_score
-            )
-
-        suggested_marks = round(
-            max_marks * combined_score,
-            2
+        semantic_score, combined_score, suggested_marks = compute_criterion_score(
+            semantic_similarity,
+            concept_score,
+            reference_score,
+            max_marks
         )
 
         normalized_answer = " ".join(answer_lower.split())
@@ -350,6 +388,17 @@ def assess_answer(student_answer, criteria, reference_answers=None):
             for phrase in misconception_list
             if " ".join(phrase.lower().split()) in normalized_answer
         ]
+
+        expected_statement = f"{criterion_name}. {description}".strip(". ")
+        detected_contradictions = detect_contradictions(
+            sentences,
+            expected_statement,
+            nli_model
+        )
+        for contradiction in detected_contradictions:
+            detected_misconceptions.append(
+                f"Contradiction: {contradiction['sentence']} ({contradiction['confidence']:.2f})"
+            )
 
         review_required = (
             semantic_similarity < 0.45
@@ -361,6 +410,7 @@ def assess_answer(student_answer, criteria, reference_answers=None):
         )
 
         results.append({
+            "criterion_id": criterion_id,
             "criterion": criterion_name,
             "max_marks": max_marks,
             "similarity": round(semantic_similarity, 3),
@@ -380,6 +430,7 @@ def assess_answer(student_answer, criteria, reference_answers=None):
                 reference_unique_score, 3
             ) if reference_unique_score is not None else None,
             "detected_misconceptions": detected_misconceptions,
+            "detected_contradictions": detected_contradictions,
             "suggested_marks": suggested_marks,
             "evidence": sentences[best_index],
             "review_required": review_required

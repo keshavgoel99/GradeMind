@@ -1,6 +1,8 @@
 
 import streamlit as st
+import plotly.express as px
 from modules.ai_assessment import assess_answer
+from modules.analytics import get_institutional_analytics
 from database import (
     initialize_database,
     create_exam,
@@ -20,6 +22,7 @@ from database import (
     create_assessment_tables,
     save_assessment,
     get_assessments,
+    get_assessment_counts,
     get_assessment_details,
     update_criterion_marks,
     finalize_assessment,
@@ -87,12 +90,13 @@ if page == "Dashboard":
     st.header("Dashboard")
 
     total_exams = get_exam_count()
+    total_assessments, pending_reviews = get_assessment_counts()
 
     col1, col2, col3 = st.columns(3)
 
     col1.metric("Total Exams", total_exams)
-    col2.metric("Assessments", 0)
-    col3.metric("Pending Reviews", 0)
+    col2.metric("Assessments", total_assessments)
+    col3.metric("Pending Reviews", pending_reviews)
 
     st.info("Welcome to GradeMind!")
 
@@ -667,18 +671,20 @@ elif page == "Answer Submission":
                 if submitted:
 
                     if student_id.strip() and answer_text.strip():
+                        try:
+                            submit_student_answer(
+                                question_id,
+                                student_id.strip(),
+                                answer_text.strip()
+                            )
 
-                        submit_student_answer(
-                            question_id,
-                            student_id.strip(),
-                            answer_text.strip()
-                        )
+                            st.success(
+                                "Student answer saved successfully!"
+                            )
 
-                        st.success(
-                            "Student answer saved successfully!"
-                        )
-
-                        st.rerun()
+                            st.rerun()
+                        except ValueError as error:
+                            st.error(str(error))
 
                     else:
                         st.error(
@@ -821,10 +827,11 @@ elif page == "AI Assessment":
                         else:
                             try:
                                 reference_answers = get_reference_answers_with_ids(question_id)
+                                criteria_with_ids = get_criteria_with_ids(question_id)
 
                                 results = assess_answer(
                                     selected_answer[2],
-                                    criteria,
+                                    criteria_with_ids,
                                     reference_answers=reference_answers
                                 )
 
@@ -1251,7 +1258,7 @@ elif page == "Assessment History":
     else:
 
         assessment_options = {
-            f"Review #{a[0]} | {a[1]} | Final: {a[5]:.2f} marks": a[0]
+            f"Review #{a[0]} | {a[1]} | Final: {(a[5] or 0.0):.2f} marks": a[0]
             for a in assessments
         }
 
@@ -1357,9 +1364,48 @@ elif page == "Analytics":
 
     st.header("Institutional Analytics")
 
-    st.info(
-        "Performance analytics will be implemented here."
+    analytics = get_institutional_analytics()
+    summary = analytics["summary"]
+
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Total Exams", summary["total_exams"])
+    col2.metric("Student Submissions", summary["total_submissions"])
+    col3.metric("Approved Assessments", summary["approved_assessments"])
+    col4.metric("Average Score", f"{summary['avg_score_pct']:.1f}%")
+
+    st.caption(
+        f"Pending reviews: {summary['pending_reviews']} | "
+        f"Avg Teacher - AI delta: {summary['avg_ai_teacher_delta']:+.2f} marks"
     )
+
+    st.divider()
+    st.subheader("Exam Overview")
+    if not analytics["exam_summary_df"].empty:
+        st.dataframe(analytics["exam_summary_df"], width="stretch")
+    else:
+        st.info("No exam data available yet.")
+
+    st.divider()
+    st.subheader("Approved Assessment Score Distribution")
+    approved_df = analytics["approved_scores_df"]
+    if not approved_df.empty:
+        fig = px.histogram(
+            approved_df,
+            x="score_pct",
+            nbins=10,
+            title="Score Percentage Distribution",
+            labels={"score_pct": "Score (%)"},
+        )
+        st.plotly_chart(fig, width="stretch")
+    else:
+        st.info("No approved assessments available yet.")
+
+    st.divider()
+    st.subheader("Criterion-Level Performance")
+    if not analytics["criterion_df"].empty:
+        st.dataframe(analytics["criterion_df"], width="stretch")
+    else:
+        st.info("No criterion evaluations recorded yet.")
 
 
 elif page == "Rubric Review":
@@ -1490,55 +1536,55 @@ elif page == "Rubric Review":
         if open_requests:
             for request in open_requests:
                 (
-                request_id,
-                teacher,
-                version,
-                category,
-                comments,
-                request_status,
-                resolution_notes,
-                created_at
-            ) = request
+                    request_id,
+                    teacher,
+                    version,
+                    category,
+                    comments,
+                    request_status,
+                    resolution_notes,
+                    created_at
+                ) = request
 
-            with st.expander(
-                f"Request #{request_id} — {category} — {teacher}"
-            ):
-                st.write(f"**Rubric version:** {version}")
-                st.write(f"**Teacher feedback:** {comments}")
-                st.caption(f"Submitted: {created_at}")
-
-                resolution = st.text_area(
-                    "How was this issue addressed?",
-                    key=f"resolution_{request_id}"
-                )
-
-                if st.button(
-                    "Mark as Addressed",
-                    key=f"resolve_{request_id}"
+                with st.expander(
+                    f"Request #{request_id} — {category} — {teacher}"
                 ):
-                    try:
-                        resolve_change_request(
-                            request_id,
-                            resolution
-                        )
-                        st.success("Request marked as addressed.")
-                        st.rerun()
-                    except Exception as error:
-                        st.error(str(error))
+                    st.write(f"**Rubric version:** {version}")
+                    st.write(f"**Teacher feedback:** {comments}")
+                    st.caption(f"Submitted: {created_at}")
+
+                    resolution = st.text_area(
+                        "How was this issue addressed?",
+                        key=f"resolution_{request_id}"
+                    )
+
+                    if st.button(
+                        "Mark as Addressed",
+                        key=f"resolve_{request_id}"
+                    ):
+                        try:
+                            resolve_change_request(
+                                request_id,
+                                resolution
+                            )
+                            st.success("Request marked as addressed.")
+                            st.rerun()
+                        except Exception as error:
+                            st.error(str(error))
         else:
             st.success("There are no open change requests.")
 
         if addressed_requests:
             st.subheader("Previously Addressed Requests")
 
-        for request in addressed_requests:
-            with st.expander(
-                f"Request #{request[0]} — {request[3]}"
-            ):
-                st.write(f"**Teacher:** {request[1]}")
-                st.write(f"**Original feedback:** {request[4]}")
-                st.write(f"**Resolution:** {request[6]}")
-                st.write(f"**Original rubric version:** {request[2]}")
+            for request in addressed_requests:
+                with st.expander(
+                    f"Request #{request[0]} — {request[3]}"
+                ):
+                    st.write(f"**Teacher:** {request[1]}")
+                    st.write(f"**Original feedback:** {request[4]}")
+                    st.write(f"**Resolution:** {request[6]}")
+                    st.write(f"**Original rubric version:** {request[2]}")
 
 
         st.subheader("Submit Your Review")
